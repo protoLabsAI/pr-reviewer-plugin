@@ -21,6 +21,11 @@ in draft holds it out of the review and promotion pipeline.
   the APPROVE review/verdict still posts. On reconciliation, a held open PR with auto-merge
   enabled is disarmed best-effort. Removing the label lets the next sweep arm normally,
   after rechecking promotion conditions, without posting a duplicate APPROVE.
+  **Release PRs are never armed:** a PR whose head branch starts with `prepare-release/`
+  (`RELEASE_BRANCH_PREFIXES` in `dispatch.py`) is approved like any other, but approve-on-green
+  never enables auto-merge on it, whatever the repo or label opt-in — release PRs are merged by
+  hand, pinned to the reviewed head and tagged. The skip is logged at INFO and the `promoted`
+  event carries `auto_merge_armed=false, auto_merge_skipped="release-branch"`.
 
 So the practical contract is: **undraft a PR only when it is ready to ship, not when you merely
 want eyes on it.**

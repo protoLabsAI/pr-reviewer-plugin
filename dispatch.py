@@ -259,6 +259,21 @@ def merge_held(facts: dict) -> bool:
     return any(str(label).strip().lower() == MERGE_HOLD_LABEL for label in facts.get("labels") or [])
 
 
+# Head-branch prefixes of release PRs (issue #396). protoAgent's Prepare Release opens
+# them from `prepare-release/vX.Y.Z`, and its release procedure merges them BY HAND,
+# pinned to the reviewed head and tagged — so approve-on-green may approve one but never
+# arms auto-merge on it, whatever opted the repo or PR in.
+RELEASE_BRANCH_PREFIXES = ("prepare-release/",)
+AUTO_MERGE_SKIP_RELEASE_BRANCH = "release-branch"
+
+
+def release_branch(facts: dict) -> bool:
+    """Whether the PR's head branch is a release branch (RELEASE_BRANCH_PREFIXES).
+    A missing or empty `head_ref` is not one."""
+    head_ref = str(facts.get("head_ref") or "")
+    return bool(head_ref) and head_ref.startswith(RELEASE_BRANCH_PREFIXES)
+
+
 # Posting a verdict is the LAST step of the most expensive thing this plugin does, and
 # it used to be the only step with no retry — a transient refusal discarded the whole
 # panel run (issue #72). Bounded, because #6: a refusal GitHub means must not re-attempt
@@ -7091,6 +7106,7 @@ class Dispatcher:
                 decision == HOLD_ALREADY_PROMOTED
                 and facts.get("auto_merge") is False
                 and not merge_held(facts)
+                and not release_branch(facts)
                 and promotion_decision(replace(obs, verdict_promoted=False)) == PROMOTE
             ):
                 await self._arm_promotion_auto_merge(repo, pr, facts)
@@ -7145,7 +7161,18 @@ class Dispatcher:
         armed = False
         held = merge_held(facts)
         opt_in = self._auto_merge_opt_in(repo, facts)
-        if not held and str(facts.get("base_ref") or "") == "main" and opt_in != "none":
+        skipped = ""
+        if release_branch(facts):
+            # Release PRs are merged by hand, pinned to the reviewed head (issue #396).
+            skipped = AUTO_MERGE_SKIP_RELEASE_BRANCH
+            log.info(
+                "[pr-reviewer] not arming auto-merge on %s#%s: head branch %r is a release "
+                "branch — release PRs are merged by hand",
+                repo,
+                pr,
+                str(facts.get("head_ref") or ""),
+            )
+        elif not held and str(facts.get("base_ref") or "") == "main" and opt_in != "none":
             # Quinn's last step: arm native squash auto-merge — but only onto main
             # (stacked PRs excluded; #901's scope lesson) and only where the repo
             # (`auto_merge_repos`) or the PR (`auto_merge_label`) opted in: the App can
@@ -7161,6 +7188,7 @@ class Dispatcher:
             auto_merge_armed=armed,
             auto_merge_opt_in=opt_in,
             merge_held=held,
+            **({"auto_merge_skipped": skipped} if skipped else {}),
         )
 
     # ── the dispatch-path `protoReview` check (#95) ───────────────────────────
