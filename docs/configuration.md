@@ -122,6 +122,30 @@ Rules-file failures never fail or void the review round.
 | `gateway_degraded_retries_5m` | `6` | `PR_REVIEWER_GATEWAY_DEGRADED_RETRIES_5M` | Model/SDK retries in 5 minutes above which the gateway reads as degraded |
 | `gateway_degraded_escalate_s` | `900` | `PR_REVIEWER_GATEWAY_DEGRADED_ESCALATE` | Seconds degraded before **one** warning is logged |
 
+### Per-stage bound (dispatcher-side)
+
+The step budgets above are enforced *inside* the workflow runner, so a runner — or the model
+gateway behind it — that stops answering never honours them. The dispatcher therefore also
+times each panel stage itself, from the stage the host last reported via `on_step`:
+
+| Stage | Bound |
+|---|---|
+| `finders` (incl. the structural seat) | `finder_timeout_s` (or the recipe's 900 when `0`) + grace |
+| `synthesize` | `synthesize_timeout_s` (or 300 when `0`) + grace |
+| `verify` | `verify_timeout_s` (or 300 when `0`) + grace |
+| `report` | `synthesize_timeout_s` (or 300 when `0`) + grace |
+
+The grace is `STAGE_TIMEOUT_GRACE_S` = **120s**, so the engine's own step cut-off lands first
+when the runner is healthy. The clock starts when a stage begins and restarts at the next
+stage; it is not a round budget. A stage that outruns its bound cancels the **attempt** (not
+the round): a non-final attempt emits `panel_retry` with `crashed="stage-timeout:<stage>"`
+(plus `stage=` and `timeout_s=`) and is retried. On the last attempt the `protoReview` check
+concludes FAILURE titled "QA panel stage `<stage>` timed out — no verdict", the operator is
+escalated once per `repo#pr@head` naming the stage, the seconds and that the PR is
+UNREVIEWED, a `stage_timeout` event is emitted, no verdict is posted, and the round returns
+`error:stage-timeout`. A host that never calls `on_step` gets no stage bound;
+`panel_attempt_timeout` and `round_timeout` stay as the backstops.
+
 ## Verification
 
 | Key | Default | Env | |
