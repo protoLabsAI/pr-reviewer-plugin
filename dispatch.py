@@ -355,6 +355,20 @@ MAX_PANEL_ATTEMPT_TIMEOUT_S = 4200  # one attempt = one runner(recipe, inputs) c
 MAX_STEP_TIMEOUT_S = 900  # any single synthesize/verify/report step
 MAX_ROUND_TIMEOUT_S = 2 * MAX_PANEL_ATTEMPT_TIMEOUT_S + 600  # a whole round: (1 + 1) attempts + 600
 
+# The dispatcher-side per-stage bound (issue #397). The step budgets above are enforced
+# INSIDE the runner, so a runner (or the model gateway behind it) that stops answering never
+# honours them, and a hung round used to run to `round_timeout_s` (9000s on mythxengine #1165,
+# #1298) with nothing saying which stage stalled. The dispatcher now times the stage the host
+# last reported via `on_step` itself: past the stage's step budget + STAGE_TIMEOUT_GRACE_S
+# (room for the engine's own cut-off to land first) the ATTEMPT is cancelled, retried, and on
+# the last attempt concluded as "stage <X> timed out". A budget of 0 means the recipe's default
+# (finders 900s, the tail steps 300s — workflows/code-review-structural.yaml). The attempt
+# and round bounds stay as backstops for a host that never calls `on_step`.
+STAGE_TIMEOUT_GRACE_S = 120
+PANEL_STAGES = ("finders", "synthesize", "verify", "report")
+_STAGE_DEFAULT_BUDGET_S = {"finders": 900, "synthesize": 300, "verify": 300, "report": 300}
+_STAGE_BUDGET_FALLBACK_S = 300  # a stage with no recipe default of its own
+
 # Recipes whose finder prompts REQUIRE the `FINDER_STATUS` line (`finder_completed`). The
 # small-diff `code-review` recipe lives in protoAgent and asks for no such line, so its
 # finders are judged by what they delivered alone — reading a line nobody asked for as
@@ -1005,6 +1019,24 @@ def _phase_for_step(step: str) -> str:
     return "finders"
 
 
+def _stage_for_phase(phase: str) -> str:
+    """A coarse phase (`_phase_for_step`) → the timed panel stage (#397). The structural
+    seat runs inside the finders stage, and the report step shows as `posting`."""
+    if phase == "structural":
+        return "finders"
+    if phase == "posting":
+        return "report"
+    return phase if phase in PANEL_STAGES else "finders"
+
+
+class StageTimeout(Exception):
+    """A panel stage outran its dispatcher-side bound (#397): `stage` hung for `seconds`."""
+
+    def __init__(self, stage: str, seconds: float):
+        super().__init__(f"stage {stage} timed out after {seconds:g}s")
+        self.stage, self.seconds = stage, seconds
+
+
 def _percentile(data: list[float], pct: float) -> float | None:
     """Nearest-rank percentile of `data` (0–100), or None when empty. Used for the rolling
     p50/p90 panel durations behind the queue's ETAs."""
@@ -1098,7 +1130,22 @@ class _RoundWatch:
     attempt task is cancelled and `superseded_by` names the head that replaced it.
     """
 
-    __slots__ = ("repo", "pr", "head", "task", "superseded_by", "closed", "checking", "phase", "check", "poll")
+    __slots__ = (
+        "repo",
+        "pr",
+        "head",
+        "task",
+        "superseded_by",
+        "closed",
+        "checking",
+        "phase",
+        "check",
+        "poll",
+        "stage",
+        "stage_started",
+        "stage_timer",
+        "stage_timeout",
+    )
 
     def __init__(self, repo: str, pr: int, head: str):
         self.repo, self.pr, self.head = repo, pr, head
@@ -1109,6 +1156,18 @@ class _RoundWatch:
         self.phase = ""
         self.check: asyncio.Task | None = None  # the head read in progress, if any
         self.poll: asyncio.TimerHandle | None = None  # the in-step supersede poll (#258)
+        # The stage the host last reported, when it started (loop time) and its watchdog
+        # timer; `stage_timeout` is set when that watchdog cancelled the attempt (#397).
+        self.stage = ""
+        self.stage_started: float | None = None
+        self.stage_timer: asyncio.TimerHandle | None = None
+        self.stage_timeout: StageTimeout | None = None
+
+    def reset_stage(self) -> None:
+        """A fresh attempt starts with no stage and no armed watchdog (#397)."""
+        if self.stage_timer is not None:
+            self.stage_timer.cancel()
+        self.stage, self.stage_started, self.stage_timer, self.stage_timeout = "", None, None, None
 
 
 class PanelQueue(asyncio.Semaphore):
@@ -1948,6 +2007,23 @@ class Dispatcher:
         output — an unverified/clean verdict — so the dispatcher voids the round instead.
         Env fallback: PR_REVIEWER_VERIFY_TIMEOUT."""
         return self._step_timeout_s("verify_timeout_s", "PR_REVIEWER_VERIFY_TIMEOUT")
+
+    def stage_budget_s(self, stage: str) -> float:
+        """Seconds the dispatcher lets panel `stage` run before it cancels the attempt (#397).
+
+        The stage's configured step budget — `finder_timeout_s` for the finders (the
+        structural seat included), `synthesize_timeout_s` for synthesize AND report (the
+        recipe's `synth_timeout` covers both), `verify_timeout_s` for verify — or the
+        recipe's default when that is 0, plus `STAGE_TIMEOUT_GRACE_S` so the engine's own
+        cut-off (a degraded step the dispatcher already handles) lands first."""
+        configured = {
+            "finders": lambda: self.finder_timeout_s,
+            "synthesize": lambda: self.synthesize_timeout_s,
+            "report": lambda: self.synthesize_timeout_s,
+            "verify": lambda: self.verify_timeout_s,
+        }.get(stage, lambda: 0)()
+        base = configured or _STAGE_DEFAULT_BUDGET_S.get(stage, _STAGE_BUDGET_FALLBACK_S)
+        return float(base) + float(STAGE_TIMEOUT_GRACE_S)
 
     @property
     def round_timeout_s(self) -> float:
@@ -3845,6 +3921,7 @@ class Dispatcher:
         try:
             phase = _phase_for_step(step)
             watch.phase = phase
+            self._arm_stage_watchdog(watch, _stage_for_phase(phase))
             hinted = self._newer_head_hint.get(f"{watch.repo}#{watch.pr}") not in (None, watch.head)
             if (
                 watch.checking
@@ -3857,6 +3934,106 @@ class Dispatcher:
             watch.check = asyncio.get_running_loop().create_task(self._check_superseded(watch))
         except Exception:  # noqa: BLE001 — a supersede check must never fail the round
             watch.checking = False
+
+    async def _on_stage_timeout(
+        self,
+        repo: str,
+        pr: int,
+        head: str,
+        watch: _RoundWatch,
+        attempt: int,
+        last: bool,
+        review_check_id: int | None,
+    ) -> str | None:
+        """An attempt the stage watchdog cancelled (#397). Not the last attempt ⇒ a
+        `panel_retry` naming the stage, and None so the loop retries. The last ⇒ the review
+        check concludes FAILURE titled with the stage, the operator is told which stage hung
+        and that the PR is UNREVIEWED, and NO verdict is posted (a timed-out critical stage
+        never yields one — #209); returns `error:stage-timeout`."""
+        timeout = watch.stage_timeout
+        stage, seconds = (timeout.stage, timeout.seconds) if timeout else (watch.stage or "unknown", 0.0)
+        log.warning(
+            "[pr-reviewer] %s#%s: panel stage %s ran past %gs (attempt %s) — attempt cancelled",
+            repo,
+            pr,
+            stage,
+            seconds,
+            attempt,
+        )
+        if not last:
+            self.telemetry.emit(
+                "panel_retry",
+                repo=repo,
+                pr=pr,
+                sha=head,
+                attempt=attempt,
+                crashed=f"stage-timeout:{stage}",
+                stage=stage,
+                timeout_s=seconds,
+                model_retries=self._round_retries(),
+            )
+            return None
+        self.telemetry.emit(
+            "stage_timeout",
+            repo=repo,
+            pr=pr,
+            sha=head,
+            attempt=attempt,
+            stage=stage,
+            timeout_s=seconds,
+            model_retries=self._round_retries(),
+        )
+        await self._conclude_review_check(
+            repo,
+            review_check_id,
+            FAILURE,
+            f"QA panel stage `{stage}` timed out — no verdict",
+            f"The review panel's `{stage}` stage on head `{head[:12]}` ran past {seconds:g}s without "
+            f"answering and was cancelled after {attempt} attempt(s). No verdict was posted; a stage "
+            f"hanging like this usually means a panel dependency (model gateway, workflow runner) has "
+            f"stopped answering. Fix it, then push or comment `@vera review` to re-trigger the review.",
+        )
+        await self._escalate(
+            f"pr-reviewer: panel stage `{stage}` hung on {repo}#{pr} — ran past {seconds:g}s on "
+            f"{attempt} attempt(s) and was cancelled; no verdict posted, PR is UNREVIEWED. A stage "
+            f"hanging this long usually means a dependency of the panel (model gateway, workflow "
+            f"runner) has stopped answering.",
+            dedup_key=f"pr-reviewer-stage-timeout:{repo}#{pr}@{head[:7]}",
+            repo=repo,
+            pr=pr,
+            head_sha=head,
+        )
+        return "error:stage-timeout"
+
+    def _arm_stage_watchdog(self, watch: _RoundWatch, stage: str) -> None:
+        """Time the stage the host just reported (#397). A NEW stage records its start and
+        re-arms the timer at that stage's budget (`stage_budget_s`); another step of the
+        same stage (the parallel finders) leaves the running clock alone. When the timer
+        fires on a still-running attempt it cancels the attempt — `watch.task`, as the
+        supersede check does, never the round — and records which stage hung, so the
+        attempt loop retries or concludes it as a named stage timeout. Never raises."""
+        try:
+            if watch.stage_timeout is not None or stage == watch.stage:
+                return
+            loop = asyncio.get_running_loop()
+            if watch.stage_timer is not None:
+                watch.stage_timer.cancel()
+            budget = self.stage_budget_s(stage)
+            watch.stage, watch.stage_started = stage, loop.time()
+
+            def fire() -> None:
+                watch.stage_timer = None
+                task = watch.task
+                if watch.stage != stage or task is None or task.done():
+                    return
+                if watch.superseded_by is not None or watch.closed:
+                    return  # already being cancelled for a reason of its own
+                watch.stage_timeout = StageTimeout(stage, budget)
+                task.cancel()
+
+            watch.stage_timer = loop.call_later(budget, fire)
+        except Exception:  # noqa: BLE001 — the watchdog must never fail the round
+            log.warning("[pr-reviewer] stage watchdog not armed on %s#%s", watch.repo, watch.pr, exc_info=True)
 
     def _arm_supersede_poll(self, watch: _RoundWatch, interval_s: float) -> None:
         """Check for a superseded head INSIDE a long step, not only at its boundary (#258).
@@ -4390,6 +4567,7 @@ class Dispatcher:
             # Bounded: a hung attempt must end as a failed attempt (retried, then reported
             # on the PR), not hold the round — and with it the PR's slot — forever.
             attempt_bound = asyncio.timeout(self.panel_attempt_timeout_s)
+            watch.reset_stage()  # each attempt times its own stages (#397)
             try:
                 async with attempt_bound:
                     # A task, so a supersede check can cancel THIS attempt without
@@ -4402,13 +4580,22 @@ class Dispatcher:
                         if watch.poll is not None:
                             watch.poll.cancel()
                             watch.poll = None
+                        if watch.stage_timer is not None:
+                            watch.stage_timer.cancel()
+                            watch.stage_timer = None
                         await _settle_attempt(watch.task)
             except asyncio.CancelledError:
                 current = asyncio.current_task()
-                if (watch.superseded_by is None and watch.closed is None) or (
+                if (watch.superseded_by is None and watch.closed is None and watch.stage_timeout is None) or (
                     current is not None and current.cancelling()
                 ):
                     raise  # the round itself is being cancelled (round timeout, shutdown)
+                if watch.superseded_by is None and watch.closed is None:
+                    # The stage watchdog cancelled this attempt (#397): retry, or end named.
+                    ended = await self._on_stage_timeout(repo, pr, head, watch, attempt, last, review_check_id)
+                    if ended is None:
+                        continue
+                    return ended
                 if watch.closed:
                     return await self._abandon_ended(repo, pr, head, watch.closed, watch.phase, review_check_id)
                 return await self._abandon_superseded(repo, pr, head, watch, review_check_id)
@@ -4454,6 +4641,13 @@ class Dispatcher:
                 # finished while the head read was out. Either way the result is a superseded
                 # head's, and is discarded (#245).
                 return await self._abandon_superseded(repo, pr, head, watch, review_check_id)
+            if watch.stage_timeout is not None:
+                # The watchdog cancelled the attempt but the host swallowed the cancel and
+                # returned anyway: a result from a timed-out stage is never a verdict (#397).
+                ended = await self._on_stage_timeout(repo, pr, head, watch, attempt, last, review_check_id)
+                if ended is None:
+                    continue
+                return ended
             failed = list(result.get("failed") or [])
             steps_now = result.get("steps") if isinstance(result.get("steps"), dict) else {}
             result = {**result, "deep_model": deep_model}
