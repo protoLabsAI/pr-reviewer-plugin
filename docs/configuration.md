@@ -146,6 +146,34 @@ UNREVIEWED, a `stage_timeout` event is emitted, no verdict is posted, and the ro
 `error:stage-timeout`. A host that never calls `on_step` gets no stage bound;
 `panel_attempt_timeout` and `round_timeout` stay as the backstops.
 
+#### When a stage timeout degrades to a Gap, and when it ends the round
+
+A stage timeout has two outcomes:
+
+- **Degrades to a Gap, and the verdict is posted.** This applies only to the `finders` stage,
+  and only when the runner takes `seed_outputs` and at least one finder lane has finished.
+  The host reports each finished step on
+  `on_step({"phase": "end", "step_id", "output"})`, and the dispatcher keeps those outputs. It
+  then starts a continuation without waiting for a retry. The continuation is a re-run seeded
+  with the finished lanes' outputs, plus a Gap for each lane that never answered, so the
+  runner dispatches only synthesize → verify → report. Each lane that never answered is
+  marked `degraded`. The review's coverage gaps list it as "stage `finders` timed out after
+  `<N>`s before this lane answered (suspected dependency: model gateway | workflow runner)":
+  model gateway if the lane started, workflow runner if it never did. A PASS is capped at
+  WARN and the marker records `complete=false`, so the round is not promoted.
+  `stage_timeout_degraded` is emitted with `repo`, `pr`, `sha`, `stage`, `lanes` and
+  `timeout_s`. The continuation is watched by the same stage watchdog and runs inside the
+  time left on the attempt's `panel_attempt_timeout`. `round_timeout` still applies.
+- **Ends with no verdict**, as described above (the operator is escalated and the round
+  returns `error:stage-timeout`), in every other case:
+  - a `synthesize`, `verify` or `report` timeout, including one inside the continuation. A
+    timed-out tail stage never yields a verdict (#209);
+  - a finders timeout when no finder lane finished, or when every lane finished;
+  - a runner that does not take `seed_outputs`;
+  - a continuation that fails, crashes or runs past the attempt's deadline. The FAILURE
+    check then names the stage that timed out: the continuation's own stage when its
+    watchdog fired, `finders` otherwise.
+
 ## Verification
 
 | Key | Default | Env | |

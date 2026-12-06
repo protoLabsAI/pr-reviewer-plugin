@@ -1376,6 +1376,7 @@ def coverage_gaps(
     lane_reasons: dict[str, str] | None = None,
     failed_lanes: list[str] | None = None,
     uncovered_files: list[str] | None = None,
+    stage_timeouts: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """{lane: why} for every lane that did not deliver a full pass — the signals the
     dispatcher already records (`degraded`, `incomplete_finders`, the structural lane
@@ -1389,9 +1390,15 @@ def coverage_gaps(
     `failed_lanes` (#357) are finder lanes that still errored after the retry while the
     other lanes delivered — carried as a coverage Gap, not an exhausted round.
     `uncovered_files` names selected files no LLM finder reported reviewing; these
-    cap coverage too, but are not counted as missing lanes."""
+    cap coverage too, but are not counted as missing lanes.
+
+    `stage_timeouts` (#400) are lanes the dispatcher's stage watchdog cut while the other
+    lanes answered; their reason names the stage, its budget and the suspected dependency,
+    replacing the generic "hit its time budget" those `degraded` lanes would otherwise read."""
     lane_reasons = lane_reasons or {}
     gaps = {str(s): "hit its time budget" for s in (degraded or [])}
+    for s, why in (stage_timeouts or {}).items():
+        gaps[str(s)] = str(why)
     for s in overran or []:
         gaps[str(s)] = "overran the model's context window — read more than it could hold"
     for s in failed_lanes or []:

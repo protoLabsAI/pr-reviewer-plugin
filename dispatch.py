@@ -589,13 +589,30 @@ def _accounting_runner(runner, *, invoke=None):
     @functools.wraps(runner)
     async def run(recipe, inputs, **kwargs):
         nonlocal current, lane_seeds, finder_context, finder_gaps
+        # The dispatcher's finders-stage continuation (#400): every lane is seeded from what the
+        # cut run reported, so the inventory is taken from THOSE seeds — never a stale one an
+        # earlier attempt left here. Ours, like `authored`; never the host runner's.
+        fresh = kwargs.pop("fresh_inventory", None)
         if recipe != "code-review-structural":
             kwargs.pop("authored", None)  # ours, for `_invoke_runner`; never the host runner's
             return await runner(recipe, inputs, **kwargs)
         seed_source = kwargs.pop("seed_source", None)
         seeds = dict(kwargs.pop("seed_outputs", {}) or {})
         first = None
-        if not all(lane in seeds for lane in _accounting.LANES):
+        if fresh is not None and all(lane in seeds for lane in _accounting.LANES):
+            binding = {
+                "attempt": uuid.uuid4().hex,
+                "repo": inputs.get("repo"),
+                "head": inputs.get("head_sha"),
+                "pr": inputs.get("pr"),
+            }
+            current = _accounting.inventory(seeds, binding)
+            for lane in fresh:
+                if lane in _accounting.LANES:
+                    current["gaps"].append(f"{lane}: execution failed or degraded")
+            lane_seeds = {lane: seeds[lane] for lane in _accounting.LANES}
+            finder_context, finder_gaps = {}, {}
+        elif not all(lane in seeds for lane in _accounting.LANES):
             binding = {
                 "attempt": uuid.uuid4().hex,
                 "repo": inputs.get("repo"),
@@ -1029,6 +1046,31 @@ def _stage_for_phase(phase: str) -> str:
     return phase if phase in PANEL_STAGES else "finders"
 
 
+def _step_event(step, kwargs: dict) -> tuple[str, str, str | None]:
+    """One `on_step` call → (step id, event phase, output). protoAgent's workflows plugin
+    calls `on_step({"phase": "start" | "end", "step_id", "subagent"[, "output"]})`; an older
+    host (and the test fakes) pass the bare step name, optionally with `phase=`/`output=`
+    keywords. The output is only returned for an `end` event that carries text (#400)."""
+    if isinstance(step, dict):
+        sid = str(step.get("step_id") or step.get("step") or "")
+        phase, output = str(step.get("phase") or ""), step.get("output")
+    else:
+        sid = str(step or "")
+        phase, output = str(kwargs.get("phase") or ""), kwargs.get("output")
+    return sid, phase, output if phase == "end" and isinstance(output, str) else None
+
+
+def _hung_lane_why(stage: str, seconds: float, started: bool) -> str:
+    """The coverage Gap for a finder lane the stage watchdog cut (#400): the stage, its budget
+    and the dependency that most likely stalled — a lane the runner dispatched but that never
+    answered waits on the model gateway; one it never dispatched, on the workflow runner."""
+    dependency = "model gateway" if started else "workflow runner"
+    return (
+        f"stage `{stage}` timed out after {seconds:g}s before this lane answered "
+        f"(suspected dependency: {dependency}); the verdict stands on the lanes that finished"
+    )
+
+
 class StageTimeout(Exception):
     """A panel stage outran its dispatcher-side bound (#397): `stage` hung for `seconds`."""
 
@@ -1145,6 +1187,8 @@ class _RoundWatch:
         "stage_started",
         "stage_timer",
         "stage_timeout",
+        "started",
+        "finished",
     )
 
     def __init__(self, repo: str, pr: int, head: str):
@@ -1162,12 +1206,19 @@ class _RoundWatch:
         self.stage_started: float | None = None
         self.stage_timer: asyncio.TimerHandle | None = None
         self.stage_timeout: StageTimeout | None = None
+        # The finder lanes this attempt's host reported starting, and those it reported
+        # finishing with their output (#400): the host's `on_step` sends `{"phase": "end",
+        # "step_id", "output"}` once a step is done, so a finders stage the watchdog cuts
+        # still knows which lanes answered and what they said.
+        self.started: set[str] = set()
+        self.finished: dict[str, str] = {}
 
     def reset_stage(self) -> None:
-        """A fresh attempt starts with no stage and no armed watchdog (#397)."""
+        """A fresh attempt starts with no stage, no armed watchdog (#397) and no lanes (#400)."""
         if self.stage_timer is not None:
             self.stage_timer.cancel()
         self.stage, self.stage_started, self.stage_timer, self.stage_timeout = "", None, None, None
+        self.started, self.finished = set(), {}
 
 
 class PanelQueue(asyncio.Semaphore):
@@ -3916,9 +3967,25 @@ class Dispatcher:
     def _watch_step(self, watch: _RoundWatch, step=None, *args, **kwargs) -> None:
         """The `on_step` callback for a watched round: report the phase as before, then, at a
         boundary worth it, schedule the supersede check (#245). Synchronous like the host's
-        callback; the head read runs as its own task. Never raises into the host."""
+        callback; the head read runs as its own task. Never raises into the host.
+
+        A host event dict is read by its `step_id` (its `str()` carries the step's whole
+        output on an `end` event, which must not decide the phase), and a finder lane's
+        start/end is recorded on the watch so a cut finders stage knows which lanes answered
+        (#400)."""
+        try:
+            sid, event, output = _step_event(step, kwargs)
+        except Exception:  # noqa: BLE001 — a malformed event must never fail the round
+            sid, event, output = "", "", None
+        if isinstance(step, dict):
+            step = sid
         self._on_panel_step(step, *args, **kwargs)
         try:
+            if sid.startswith(FINDER_STEP_PREFIX):
+                if output is not None:
+                    watch.finished[sid] = output
+                elif event != "end":
+                    watch.started.add(sid)
             phase = _phase_for_step(step)
             watch.phase = phase
             self._arm_stage_watchdog(watch, _stage_for_phase(phase))
@@ -4004,6 +4071,126 @@ class Dispatcher:
             head_sha=head,
         )
         return "error:stage-timeout"
+
+    async def _continue_past_hung_finders(
+        self,
+        runner,
+        recipe: str,
+        inputs: dict,
+        watch: _RoundWatch,
+        step_kwargs: dict,
+        deadline: float | None,
+        *,
+        repo: str,
+        pr: int,
+        head: str,
+        attempt: int,
+    ) -> dict | None:
+        """A finders stage the watchdog cut while some lanes had answered (#400): finish the
+        round on those lanes instead of discarding them.
+
+        The cancelled run's own result never comes back, so the lanes' outputs are the ones the
+        host reported on their `end` events. They are seeded into a re-run (`seed_outputs`,
+        protoAgent#3571) together with a Gap for every lane that never answered, so the runner
+        only dispatches synthesize → verify → report. That continuation runs as the attempt's
+        task — the stage watchdog and the supersede poll watch it — and inside what is left
+        of the attempt's `panel_attempt_timeout_s` (the round bound wraps it too). The hung
+        lanes come back `degraded`, with `stage_timeout_gaps` naming the stage, the budget and
+        the suspected dependency for the review's coverage gaps.
+
+        None — the caller takes the #397 path (retry, or no verdict) — when the stage was not
+        `finders`, no finder lane finished, every lane finished (the hang was not a lane's),
+        the runner cannot take `seed_outputs`, or the continuation itself failed, crashed or
+        timed out. A continuation the watchdog cut leaves ITS stage on `watch.stage_timeout`,
+        so a hung synthesize/verify/report is named as such and still never yields a verdict
+        (#209); any other failure restores the finders timeout."""
+        timeout = watch.stage_timeout
+        if timeout is None or timeout.stage != "finders":
+            return None
+        finished = {s: out for s, out in watch.finished.items() if s.startswith(FINDER_STEP_PREFIX)}
+        started = set(watch.started)
+        lanes = {*started, *finished}
+        if recipe == "code-review-structural":
+            lanes.update(_accounting.LANES)
+        hung = sorted(s for s in lanes if s not in finished)
+        if not finished or not hung or not _accepts_keyword(runner, "seed_outputs"):
+            return None
+        why = {s: _hung_lane_why(timeout.stage, timeout.seconds, s in started) for s in hung}
+        seeds = {
+            **finished,
+            **{
+                s: f"Gap: step {s} exceeded its {timeout.seconds:g}s time budget — {why[s]}.\n\n```json\n[]\n```"
+                for s in hung
+            },
+        }
+        extra = {"fresh_inventory": hung} if getattr(runner, "_accounting_physical_validation", False) else {}
+        log.warning(
+            "[pr-reviewer] %s#%s: finders stage ran past %gs with %s unanswered — continuing on %s",
+            repo,
+            pr,
+            timeout.seconds,
+            ", ".join(hung),
+            ", ".join(sorted(finished)),
+        )
+        watch.reset_stage()
+        try:
+            async with asyncio.timeout_at(deadline):
+                watch.task = asyncio.ensure_future(
+                    self._invoke_runner(
+                        runner, recipe, inputs, seed_outputs=seeds, authored=set(hung), **extra, **step_kwargs
+                    )
+                )
+                self._arm_supersede_poll(watch, self.supersede_poll_s)
+                # Seeded finders are never dispatched, so the next stage is synthesize; its
+                # clock starts now in case the host stalls before reporting it.
+                self._arm_stage_watchdog(watch, "synthesize")
+                try:
+                    again = await watch.task
+                finally:
+                    if watch.poll is not None:
+                        watch.poll.cancel()
+                        watch.poll = None
+                    if watch.stage_timer is not None:
+                        watch.stage_timer.cancel()
+                        watch.stage_timer = None
+                    await _settle_attempt(watch.task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if (watch.superseded_by is None and watch.closed is None and watch.stage_timeout is None) or (
+                current is not None and current.cancelling()
+            ):
+                raise  # the round itself is being cancelled (round timeout, shutdown)
+            again = None
+        except Exception as exc:  # noqa: BLE001 — the attempt deadline's TimeoutError included
+            log.warning("[pr-reviewer] %s#%s: finders continuation failed (%s: %s)", repo, pr, type(exc).__name__, exc)
+            again = None
+        if watch.check is not None and not watch.check.done():
+            await asyncio.wait({watch.check})
+        if again is not None and watch.stage_timeout is None and not again.get("failed"):
+            self.telemetry.emit(
+                "stage_timeout_degraded",
+                repo=repo,
+                pr=pr,
+                sha=head,
+                stage=timeout.stage,
+                lanes=hung,
+                timeout_s=timeout.seconds,
+                attempt=attempt,
+                finished=sorted(finished),
+            )
+            steps = again.get("steps") if isinstance(again.get("steps"), dict) else {}
+            return {
+                **again,
+                "steps": {**seeds, **steps},
+                "degraded": [
+                    *(again.get("degraded") or []),
+                    *(s for s in hung if s not in (again.get("degraded") or [])),
+                ],
+                "stage_timeout_gaps": why,
+            }
+        if watch.stage_timeout is None:
+            watch.stage_timeout = timeout
+        return None
 
     def _arm_stage_watchdog(self, watch: _RoundWatch, stage: str) -> None:
         """Time the stage the host just reported (#397). A NEW stage records its start and
@@ -4591,14 +4778,36 @@ class Dispatcher:
                 ):
                     raise  # the round itself is being cancelled (round timeout, shutdown)
                 if watch.superseded_by is None and watch.closed is None:
-                    # The stage watchdog cancelled this attempt (#397): retry, or end named.
-                    ended = await self._on_stage_timeout(repo, pr, head, watch, attempt, last, review_check_id)
-                    if ended is None:
-                        continue
-                    return ended
-                if watch.closed:
+                    # The stage watchdog cancelled this attempt (#397). A finders stage some
+                    # lanes answered in is finished on those lanes (#400); otherwise — or if
+                    # that continuation fails — retry, or end named.
+                    continued = await self._continue_past_hung_finders(
+                        runner,
+                        recipe,
+                        inputs,
+                        watch,
+                        step_kwargs,
+                        attempt_bound.when(),
+                        repo=repo,
+                        pr=pr,
+                        head=head,
+                        attempt=attempt,
+                    )
+                    if continued is not None:
+                        result = continued
+                    elif watch.closed:
+                        return await self._abandon_ended(repo, pr, head, watch.closed, watch.phase, review_check_id)
+                    elif watch.superseded_by is not None:
+                        return await self._abandon_superseded(repo, pr, head, watch, review_check_id)
+                    else:
+                        ended = await self._on_stage_timeout(repo, pr, head, watch, attempt, last, review_check_id)
+                        if ended is None:
+                            continue
+                        return ended
+                elif watch.closed:
                     return await self._abandon_ended(repo, pr, head, watch.closed, watch.phase, review_check_id)
-                return await self._abandon_superseded(repo, pr, head, watch, review_check_id)
+                else:
+                    return await self._abandon_superseded(repo, pr, head, watch, review_check_id)
             except Exception as exc:  # noqa: BLE001 — the attempt's own TimeoutError included
                 timed_out = isinstance(exc, TimeoutError) and attempt_bound.expired()
                 why = f"timed out after {self.panel_attempt_timeout_s:g}s" if timed_out else type(exc).__name__
@@ -4644,10 +4853,29 @@ class Dispatcher:
             if watch.stage_timeout is not None:
                 # The watchdog cancelled the attempt but the host swallowed the cancel and
                 # returned anyway: a result from a timed-out stage is never a verdict (#397).
-                ended = await self._on_stage_timeout(repo, pr, head, watch, attempt, last, review_check_id)
-                if ended is None:
-                    continue
-                return ended
+                # Only the lanes the host reported finishing are carried on (#400).
+                continued = await self._continue_past_hung_finders(
+                    runner,
+                    recipe,
+                    inputs,
+                    watch,
+                    step_kwargs,
+                    attempt_bound.when(),
+                    repo=repo,
+                    pr=pr,
+                    head=head,
+                    attempt=attempt,
+                )
+                if watch.closed:
+                    return await self._abandon_ended(repo, pr, head, watch.closed, watch.phase, review_check_id)
+                if watch.superseded_by is not None:
+                    return await self._abandon_superseded(repo, pr, head, watch, review_check_id)
+                if continued is None:
+                    ended = await self._on_stage_timeout(repo, pr, head, watch, attempt, last, review_check_id)
+                    if ended is None:
+                        continue
+                    return ended
+                result = continued
             failed = list(result.get("failed") or [])
             steps_now = result.get("steps") if isinstance(result.get("steps"), dict) else {}
             result = {**result, "deep_model": deep_model}
@@ -5015,6 +5243,9 @@ class Dispatcher:
             lane_reasons=lane_repo_gaps,
             failed_lanes=finder_failed,
             uncovered_files=uncovered_files,
+            stage_timeouts=result.get("stage_timeout_gaps")
+            if isinstance(result.get("stage_timeout_gaps"), dict)
+            else None,
         )
         accounting = _accounting.coverage(result, recipe, history=history)
         if report_lost and accounting["supported"] and accounting["complete"]:
