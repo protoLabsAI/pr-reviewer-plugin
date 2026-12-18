@@ -142,3 +142,14 @@ def _clear_github_scoped_rounds():
     _d._GITHUB_SCOPED.clear()
     yield
     _d._GITHUB_SCOPED.clear()
+
+
+@pytest.fixture(autouse=True)
+def _isolated_state_home(monkeypatch, tmp_path_factory):
+    """Every `PR_REVIEWER_HOME` fallback (`_state_home`, the checkout cache, protopatch's
+    telemetry, refutations) otherwise lands in the developer's REAL
+    `~/.protoagent/pr-reviewer` — a test that registers the plugin with no `state_root`
+    wrote fixture `drop`/`repo_search` events into the telemetry operators read. Point it
+    at a per-test temp dir; a test that sets its own `PR_REVIEWER_HOME` or passes
+    `state_root` still wins (its `setenv` runs after this one; `state_root` is read first)."""
+    monkeypatch.setenv("PR_REVIEWER_HOME", str(tmp_path_factory.mktemp("pr-reviewer-home")))
