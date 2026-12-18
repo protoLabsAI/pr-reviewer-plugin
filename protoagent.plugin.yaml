@@ -129,6 +129,7 @@ config:
                                # -> nothing (#354: under `all` 20 of 40 live rounds held, none for a real
                                # loss). `all` = any gap, the #329 behaviour. `off` = audit trail only.
   structural_plan: true        # false = let `clawpatch ci --since` pick the features (pre-#232; the rollback)
+  structural_line_scope: shadow # off disables measurement; enforce drops findings outside changed lines
   structural_symbol_scope: true # rank the features the diff touches ahead of SIBLINGS (#340): features that own
                                # a changed file while the diff provably touches none of their own code (one
                                # feature per route handler, each owning the whole routes file). The cap spends
@@ -178,6 +179,7 @@ settings:
   - {key: structural_jobs, label: "protoPatch concurrent feature reviews (0 = engine default)", type: int}
   - {key: structural_max_features, label: "protoPatch features per pass (0 = no cap)", type: int}
   - {key: structural_plan, label: "protoPatch: plugin plans the features (off = clawpatch --since)", type: bool}
+  - {key: structural_line_scope, label: "protoPatch: changed-line scope (off, shadow, enforce)", type: string}
   - {key: structural_symbol_scope, label: "protoPatch: rank features the diff touches first (off = by file only)", type: bool}
   - {key: model, label: "protoPatch model override", type: string}
 

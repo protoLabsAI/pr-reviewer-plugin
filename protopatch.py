@@ -899,6 +899,12 @@ def _touches_change(ref: dict, ranges: dict[str, list[tuple[int, int]]] | None) 
     return any(start <= hi + ANCHOR_CONTEXT_LINES and lo - ANCHOR_CONTEXT_LINES <= end for lo, hi in spans)
 
 
+def outside_changed_lines(record: dict, ranges: dict[str, list[tuple[int, int]]] | None) -> bool:
+    """Whether all evidence paths miss changed lines, including anchor context."""
+    refs = [e for e in record.get("evidence") or [] if isinstance(e, dict) and e.get("path")]
+    return bool(ranges and refs and not any(_touches_change(ref, ranges) for ref in refs))
+
+
 def map_finding(record: dict, ranges: dict[str, list[tuple[int, int]]] | None = None) -> dict | None:
     """One protoPatch FindingRecord → an ADR 0077 finding dict, or None if not reportable.
 
@@ -945,6 +951,9 @@ def read_findings(
     changed_files: set[str] | None,
     ranges: dict[str, list[tuple[int, int]]] | None = None,
     cached: list[dict] | None = None,
+    *,
+    line_scope: str = "off",
+    would_drop: list | None = None,
 ) -> list[dict]:
     """Open findings from `<state>/findings/*.json`, confined to this PR.
 
@@ -958,6 +967,8 @@ def read_findings(
     signature dedup (a replayed record and a fresh twin count once), the same anchor choice
     against this pass's changed lines — a cached row is re-validated, never trusted as rendered.
     """
+    if line_scope not in ("off", "shadow", "enforce"):
+        line_scope = "shadow"
     findings_dir = state_dir / "findings"
     records: list[tuple[str, dict]] = []  # (fallback signature, raw record)
     if findings_dir.is_dir():
@@ -983,6 +994,11 @@ def read_findings(
         mapped = map_finding(record, ranges)
         if mapped:
             seen.add(sig)
+            if line_scope != "off" and outside_changed_lines(record, ranges):
+                if would_drop is not None:
+                    would_drop.append(mapped)
+                if line_scope == "enforce":
+                    continue
             out.append(mapped)
     return out
 
@@ -1146,6 +1162,9 @@ class ProtoPatchRunner:
             "no",
             "off",
         )
+        self.line_scope = str(self.cfg.get("structural_line_scope", "shadow")).strip().lower()
+        if self.line_scope not in ("off", "shadow", "enforce"):
+            self.line_scope = "shadow"
         # Per-feature structural results reused across passes when nothing a feature's prompt
         # depends on changed (#312). None = `structural_result_cache: false`, the off switch:
         # every planned feature runs, exactly as before.
@@ -1821,7 +1840,24 @@ class ProtoPatchRunner:
         the same diff confinement, dedup, anchor choice, lint check and refutation pre-marks."""
         ranges = await self._changed_ranges(checkout, base_sha)
         replayed = [r for hit in cached or [] for r in hit.get("records") or [] if isinstance(r, dict)]
-        findings = read_findings(state_dir, changed, ranges, cached=replayed)
+        would_drop: list[dict] = []
+        findings = read_findings(
+            state_dir, changed, ranges, cached=replayed, line_scope=self.line_scope, would_drop=would_drop
+        )
+        if self.line_scope != "off":
+            _telemetry(self.cfg).emit(
+                "structural_line_scope",
+                repo=repo,
+                pr=pr,
+                sha=head_sha,
+                mode=self.line_scope,
+                reported=len(findings),
+                would_drop=len(would_drop),
+                dropped=[
+                    {**{key: f[key] for key in ("file", "line", "severity")}, "claim": f["claim"][:200]}
+                    for f in would_drop
+                ],
+            )
         # A finding that cites a lint rule is settled by the linter CI runs, not by a model
         # (#232 ask 6, protoAgent#4017 r1: F841 on a tuple-unpack target, which F841 never
         # flags). Refuted ⇒ dropped here, before the relay can carry it; anything uncertain
