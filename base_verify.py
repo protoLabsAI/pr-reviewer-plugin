@@ -94,9 +94,19 @@ def resolve_endpoint(cfg: dict | None) -> tuple[str, str, str] | None:
     """`(api_key, chat_completions_url, model)` for the OpenAI-compatible gateway, or None when any
     piece is missing (⇒ the verifier is inert and fails closed). Env wins; the host's own model
     config (`graph.sdk.config`) is the fallback — the same resolution `protopatch._gateway_creds`
-    uses, so a wizard-configured deployment that keeps its key in config is not starved."""
+    uses, so a wizard-configured deployment that keeps its key in config is not starved.
+
+    `gateway_api_key_env` names the env var holding the key for `gateway_base_url`. When set it is
+    the only key source: an unset or empty variable leaves the verifier inert instead of sending the
+    gateway key to an endpoint it was not issued for."""
     cfg = cfg or {}
-    key = os.environ.get("GATEWAY_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    key_env = str(cfg.get("gateway_api_key_env") or "").strip()
+    if key_env:
+        key = os.environ.get(key_env) or ""
+        if not key:
+            return None
+    else:
+        key = os.environ.get("GATEWAY_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
     base = str(cfg.get("gateway_base_url") or "") or os.environ.get("OPENAI_BASE_URL") or ""
     model = os.environ.get("PR_REVIEWER_BASE_VERIFIER_MODEL") or str(
         cfg.get("base_verifier_model") or cfg.get("model") or ""
