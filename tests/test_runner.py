@@ -110,6 +110,61 @@ async def test_explicit_gateway_base_url_beats_host_config(tmp_path, pr_refs, mo
     assert seen["env"]["OPENAI_BASE_URL"] == "http://elsewhere:9000/v1"
 
 
+async def test_gateway_api_key_env_is_the_only_key_source(tmp_path, pr_refs, monkeypatch):
+    # An endpoint that does not take the gateway key (the host's model passthrough wants the
+    # operator token): the named variable feeds clawpatch, and the gateway key is not sent.
+    monkeypatch.setenv("GATEWAY_API_KEY", "gateway-key")
+    monkeypatch.setenv("MY_OPERATOR_TOKEN", "operator-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "ghtok")
+    seen = {}
+    r = runner(
+        tmp_path,
+        cfg={"gateway_base_url": "http://127.0.0.1:7870/api/models/x/v1", "gateway_api_key_env": "MY_OPERATOR_TOKEN"},
+        run_clawpatch=make_clawpatch(on_run=lambda a, c, env, b: seen.update(env=env)),
+    )
+    out = await r.review(1, "octo/repo")
+    assert "reportable finding(s)" in out
+    assert seen["env"]["GATEWAY_API_KEY"] == "operator-token"
+    assert seen["env"]["OPENAI_BASE_URL"] == "http://127.0.0.1:7870/api/models/x/v1"
+
+
+async def test_gateway_api_key_env_unset_degrades_without_falling_back(tmp_path, monkeypatch):
+    # A typo in the name must not send the gateway key (env or host config) to the other endpoint.
+    import sys
+    import types
+
+    monkeypatch.setenv("GATEWAY_API_KEY", "gateway-key")
+    monkeypatch.delenv("NO_SUCH_VAR", raising=False)
+    sdk = types.ModuleType("graph.sdk")
+    sdk.config = lambda: types.SimpleNamespace(api_key="cfg-key", api_base="http://localhost:4000/v1")
+    monkeypatch.setitem(sys.modules, "graph.sdk", sdk)
+    ran = []
+    r = runner(
+        tmp_path,
+        cfg={"gateway_api_key_env": "NO_SUCH_VAR"},
+        run_clawpatch=make_clawpatch(on_run=lambda a, c, env, b: ran.append(env)),
+    )
+    out = await r.review(1, "octo/repo")
+    assert out.startswith("PROTOPATCH UNAVAILABLE") and "NO_SUCH_VAR" in out
+    assert not ran
+
+
+def test_base_verifier_endpoint_honours_gateway_api_key_env(monkeypatch):
+    from pr_reviewer.base_verify import resolve_endpoint
+
+    monkeypatch.setenv("GATEWAY_API_KEY", "gateway-key")
+    monkeypatch.setenv("MY_OPERATOR_TOKEN", "operator-token")
+    cfg = {
+        "gateway_base_url": "http://127.0.0.1:7870/api/models/x/v1",
+        "model": "m",
+        "gateway_api_key_env": "MY_OPERATOR_TOKEN",
+    }
+    assert resolve_endpoint(cfg) == ("operator-token", "http://127.0.0.1:7870/api/models/x/v1/chat/completions", "m")
+    monkeypatch.delenv("MY_OPERATOR_TOKEN")
+    assert resolve_endpoint(cfg) is None
+    assert resolve_endpoint({**cfg, "gateway_api_key_env": ""})[0] == "gateway-key"
+
+
 async def test_unresolvable_pr_degrades(tmp_path, gateway_env, monkeypatch):
     async def fake_run_gh(args, timeout=30):
         return 1, "", "HTTP 404: Not Found"

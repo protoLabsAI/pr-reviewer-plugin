@@ -1176,6 +1176,7 @@ class ProtoPatchRunner:
         self.bin = str(self.cfg.get("clawpatch_bin") or "clawpatch")
         self.model = str(self.cfg.get("model") or "")
         self.gateway_base_url = str(self.cfg.get("gateway_base_url") or "")
+        self.gateway_api_key_env = str(self.cfg.get("gateway_api_key_env") or "").strip()
         self.cache = CheckoutCache(
             self.checkout_root,
             ttl_s=int(self.cfg.get("checkout_ttl_s") or 3600),
@@ -1198,7 +1199,24 @@ class ProtoPatchRunner:
         host, the agent's own model config (`model.api_key` / `model.api_base`) is
         the fallback — wizard-configured deployments keep the key in config, not
         env, so env-only resolution would starve the subprocess. Host-free (tests,
-        standalone) the lazy import just fails and env is all there is."""
+        standalone) the lazy import just fails and env is all there is.
+
+        `pr_reviewer.gateway_api_key_env` names the env var that holds the key for
+        `gateway_base_url`, for an endpoint that does not take the gateway's key — the host's
+        own model passthrough wants the operator token. When it is set that variable is the
+        ONLY key source: unset or empty means no key, never the gateway key sent to an
+        endpoint it was not issued for."""
+        if self.gateway_api_key_env:
+            key = os.environ.get(self.gateway_api_key_env) or ""
+            base = self.gateway_base_url
+            if key and not base:
+                try:
+                    from graph.sdk import config as host_config
+
+                    base = str(getattr(host_config(), "api_base", "") or "")
+                except Exception:  # noqa: BLE001 — no host present
+                    pass
+            return key, base
         key = os.environ.get("GATEWAY_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
         base = self.gateway_base_url
         if not key or not base:
@@ -1570,6 +1588,11 @@ class ProtoPatchRunner:
             return unavailable(err)
         gateway_key, gateway_base = self._gateway_creds()
         if not gateway_key:
+            if self.gateway_api_key_env:
+                return unavailable(
+                    f"no gateway credentials (pr_reviewer.gateway_api_key_env names "
+                    f"{self.gateway_api_key_env}, which is unset or empty)"
+                )
             return unavailable(
                 "no gateway credentials (GATEWAY_API_KEY / OPENAI_API_KEY unset, no model.api_key in host config)"
             )

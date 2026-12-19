@@ -210,6 +210,7 @@ See [structural](structural.md) for what each does.
 | `structural_result_cache` | `true` | Serve a planned feature from its cached result when its owned+context file blobs at head, the engine version, the model and the plugin version are unchanged since a COMPLETED review ([details](structural.md#result-cache)). Partial, timed-out or failed features are never cached; any cache fault re-runs the feature. `false` always runs every planned feature |
 | `model` | `""` | `clawpatch --model` override; empty = its default (`protolabs/smart`) |
 | `gateway_base_url` | `""` | Exported as `OPENAI_BASE_URL` to clawpatch; empty = its default |
+| `gateway_api_key_env` | `""` | Name of the env var holding the key for `gateway_base_url`, for an endpoint that does not take the gateway's key. When set it is the only key source for clawpatch and the base verifier: an unset or empty variable degrades the structural lane to a gap rather than sending the gateway key elsewhere. Empty = `GATEWAY_API_KEY` / `OPENAI_API_KEY`, then the host's `model.api_key`. [Example](#structural-lane-on-a-subscription-model) |
 | `lint_check` | `true` | Re-run a cited ruff rule with the repo's pinned ruff |
 | `lint_check_budget_s` | `90` | Cap for the whole check (install + runs) per pass |
 | `lint_install_timeout_s` | `60` | Cap for one ruff install |
@@ -237,3 +238,20 @@ These are editable in the console: `repos`, `shadow_mode`, `promotion_owner`,
 The manifest also declares `public_paths: [/plugins/pr-reviewer/webhook]` (the HMAC is the auth)
 and `capabilities` (network: `api.github.com`, `github.com`; filesystem: the state home). The
 capabilities block is shown in the console but not yet enforced.
+
+## Structural lane on a subscription model
+
+clawpatch and the base verifier speak OpenAI `/chat/completions` to a gateway. To run them on a
+model the host reaches through a native subscription sign-in (`anthropic-oauth`), point them at the
+host's own raw model passthrough, which takes the operator token rather than the gateway key:
+
+```yaml
+pr_reviewer:
+  model: claude-sonnet-5-5
+  gateway_base_url: http://127.0.0.1:7870/api/models/anthropic-oauth/v1
+  gateway_api_key_env: A2A_AUTH_TOKEN
+```
+
+The passthrough is loopback-only by default and non-streaming, which is what clawpatch sends. It
+ignores `response_format`, so the JSON shape rests on the prompt alone, and it drops `temperature`
+for Claude, so the base verifier's `temperature: 0` does not apply there.

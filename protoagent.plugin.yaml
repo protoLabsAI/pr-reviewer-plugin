@@ -146,6 +146,10 @@ config:
                                # false = always run every planned feature (the rollback).
   model: ""                    # clawpatch --model override; "" = its default (protolabs/smart)
   gateway_base_url: ""         # exported as OPENAI_BASE_URL to clawpatch; "" = its default
+  gateway_api_key_env: ""      # NAME of the env var holding the key for gateway_base_url, when that
+                               # endpoint does not take the gateway's key (the host's model passthrough
+                               # wants the operator token). Set = the only key source; "" = GATEWAY_API_KEY
+                               # / OPENAI_API_KEY, then the host's model.api_key.
   checkout_root: ""            # "" = ~/.protoagent/pr-reviewer/checkouts
   state_root: ""               # "" = ~/.protoagent/pr-reviewer/clawpatch (per-repo dirs: refuted.json, provider-failures/; each review works in <repo>/scratch/)
   refutation_ttl_days: 14      # how long a verifier-refuted claim stays remembered per repo — protoPatch (#190) and LLM lanes (#207)
@@ -182,6 +186,7 @@ settings:
   - {key: structural_line_scope, label: "protoPatch: changed-line scope (off, shadow, enforce)", type: string}
   - {key: structural_symbol_scope, label: "protoPatch: rank features the diff touches first (off = by file only)", type: bool}
   - {key: model, label: "protoPatch model override", type: string}
+  - {key: gateway_api_key_env, label: "protoPatch: env var holding the endpoint key (empty = gateway key)", type: string}
 
 # The webhook page-load can't carry a bearer — the HMAC inside the handler is the
 # auth (no secret configured ⇒ every delivery 403s).

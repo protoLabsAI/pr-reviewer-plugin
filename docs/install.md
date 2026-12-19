@@ -8,7 +8,7 @@
 | The `github` plugin enabled | Finders and verifiers read PRs, files and threads through it. |
 | `git` and `gh` | Clones for the structural pass, PR reads. `gh` must be authenticated, or `GITHUB_TOKEN` / `GH_TOKEN` set. With App credentials configured the plugin keeps `GH_TOKEN` fresh itself. |
 | `clawpatch` | The [protoPatch](https://github.com/protoLabsAI/protoPatch) CLI: `npm i -g @protolabsai/protopatch`. Missing it degrades the structural lane to a gap, never an error. See [structural](structural.md). |
-| Gateway credentials in the host env | `GATEWAY_API_KEY` or `OPENAI_API_KEY`, plus `OPENAI_BASE_URL` (or `pr_reviewer.gateway_base_url`) for a non-default gateway. clawpatch reads these. |
+| Gateway credentials in the host env | `GATEWAY_API_KEY` or `OPENAI_API_KEY`, plus `OPENAI_BASE_URL` (or `pr_reviewer.gateway_base_url`) for a non-default gateway. clawpatch reads these. `pr_reviewer.gateway_api_key_env` names a different env var for the key. |
 | A GitHub App (recommended) | Reviews post as the App's bot identity and checks need App auth. A PAT or machine user works for a trial but cannot write check runs. |
 
 ## Install the plugin
