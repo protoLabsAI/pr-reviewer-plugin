@@ -912,8 +912,8 @@ steps:
 
       The PR comment is BUILT from your blocks, per your output discipline: put the
       brief between `<!-- brief -->` and `<!-- /brief -->`, ahead of the findings JSON.
-      Deliberate as much as you like outside them — none of it is published, and a
-      brief outside them is not published either.
+      Only what sits between them is published as the brief — a brief outside
+      them is not published at all.
 
       ## Account for what this panel said before
 
