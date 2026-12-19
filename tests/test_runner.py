@@ -145,8 +145,40 @@ async def test_gateway_api_key_env_unset_degrades_without_falling_back(tmp_path,
         run_clawpatch=make_clawpatch(on_run=lambda a, c, env, b: ran.append(env)),
     )
     out = await r.review(1, "octo/repo")
+    assert out.startswith("PROTOPATCH UNAVAILABLE") and "gateway_base_url" in out
+    assert not ran
+    r = runner(
+        tmp_path,
+        cfg={"gateway_api_key_env": "NO_SUCH_VAR", "gateway_base_url": "http://127.0.0.1:7870/api/models/x/v1"},
+        run_clawpatch=make_clawpatch(on_run=lambda a, c, env, b: ran.append(env)),
+    )
+    out = await r.review(1, "octo/repo")
     assert out.startswith("PROTOPATCH UNAVAILABLE") and "NO_SUCH_VAR" in out
     assert not ran
+
+
+async def test_gateway_api_key_env_without_a_base_url_sends_the_key_nowhere(tmp_path, monkeypatch):
+    # The named key (an operator token) must never be paired with the host's gateway or OPENAI_BASE_URL.
+    import sys
+    import types
+
+    from pr_reviewer.base_verify import resolve_endpoint
+
+    monkeypatch.setenv("MY_OPERATOR_TOKEN", "operator-token")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://gateway:4000/v1")
+    sdk = types.ModuleType("graph.sdk")
+    sdk.config = lambda: types.SimpleNamespace(api_key="cfg-key", api_base="http://gateway:4000/v1", model="m")
+    monkeypatch.setitem(sys.modules, "graph.sdk", sdk)
+    ran = []
+    r = runner(
+        tmp_path,
+        cfg={"gateway_api_key_env": "MY_OPERATOR_TOKEN"},
+        run_clawpatch=make_clawpatch(on_run=lambda a, c, env, b: ran.append(env)),
+    )
+    out = await r.review(1, "octo/repo")
+    assert out.startswith("PROTOPATCH UNAVAILABLE") and "gateway_base_url" in out
+    assert not ran
+    assert resolve_endpoint({"gateway_api_key_env": "MY_OPERATOR_TOKEN", "model": "m"}) is None
 
 
 def test_base_verifier_endpoint_honours_gateway_api_key_env(monkeypatch):
