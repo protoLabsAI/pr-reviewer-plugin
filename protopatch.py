@@ -1205,18 +1205,14 @@ class ProtoPatchRunner:
         `gateway_base_url`, for an endpoint that does not take the gateway's key — the host's
         own model passthrough wants the operator token. When it is set that variable is the
         ONLY key source: unset or empty means no key, never the gateway key sent to an
-        endpoint it was not issued for."""
+        endpoint it was not issued for. It also REQUIRES `gateway_base_url`: without one there
+        is no endpoint the key was issued for, so no key is returned."""
         if self.gateway_api_key_env:
-            key = os.environ.get(self.gateway_api_key_env) or ""
-            base = self.gateway_base_url
-            if key and not base:
-                try:
-                    from graph.sdk import config as host_config
-
-                    base = str(getattr(host_config(), "api_base", "") or "")
-                except Exception:  # noqa: BLE001 — no host present
-                    pass
-            return key, base
+            # The named key belongs to `gateway_base_url` and to nothing else: with no base URL
+            # set it would be paired with the host's gateway and sent there (#407 review).
+            if not self.gateway_base_url:
+                return "", ""
+            return os.environ.get(self.gateway_api_key_env) or "", self.gateway_base_url
         key = os.environ.get("GATEWAY_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
         base = self.gateway_base_url
         if not key or not base:
@@ -1589,6 +1585,11 @@ class ProtoPatchRunner:
         gateway_key, gateway_base = self._gateway_creds()
         if not gateway_key:
             if self.gateway_api_key_env:
+                if not self.gateway_base_url:
+                    return unavailable(
+                        "no gateway credentials (pr_reviewer.gateway_api_key_env is set but "
+                        "pr_reviewer.gateway_base_url is empty; the named key is only sent to that URL)"
+                    )
                 return unavailable(
                     f"no gateway credentials (pr_reviewer.gateway_api_key_env names "
                     f"{self.gateway_api_key_env}, which is unset or empty)"

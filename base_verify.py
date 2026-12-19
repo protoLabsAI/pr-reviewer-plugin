@@ -98,12 +98,14 @@ def resolve_endpoint(cfg: dict | None) -> tuple[str, str, str] | None:
 
     `gateway_api_key_env` names the env var holding the key for `gateway_base_url`. When set it is
     the only key source: an unset or empty variable leaves the verifier inert instead of sending the
-    gateway key to an endpoint it was not issued for."""
+    gateway key to an endpoint it was not issued for. It requires `gateway_base_url`; without one the
+    verifier is inert rather than sending the named key to `OPENAI_BASE_URL` or the host's gateway."""
     cfg = cfg or {}
     key_env = str(cfg.get("gateway_api_key_env") or "").strip()
     if key_env:
+        # The named key is only ever sent to `gateway_base_url`: no base URL, or no key, ⇒ inert.
         key = os.environ.get(key_env) or ""
-        if not key:
+        if not key or not str(cfg.get("gateway_base_url") or ""):
             return None
     else:
         key = os.environ.get("GATEWAY_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
