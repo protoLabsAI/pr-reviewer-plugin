@@ -4,26 +4,30 @@
 
 | Need | Why |
 |---|---|
-| protoAgent ≥ 0.170.0 | The bundled recipe takes its finder budget from an input (protoAgent#3555), and 0.170.0 carries the completion guard (protoAgent#3553) the structural relay relies on. The manifest pins this and refuses to load on an older core. |
-| The `github` plugin enabled | Finders and verifiers read PRs, files and threads through it. |
+| protoAgent ≥ 0.186.0 | The manifest pins this and refuses to load on an older core. |
+| The `workflows` plugin enabled | It runs the review panels. It ships with protoAgent and is **off by default**. Without it no review runs. |
+| The `github` plugin installed and enabled | Finders and verifiers read PRs, files and threads through it. It is not built into protoAgent. |
 | `git` and `gh` | Clones for the structural pass, PR reads. `gh` must be authenticated, or `GITHUB_TOKEN` / `GH_TOKEN` set. With App credentials configured the plugin keeps `GH_TOKEN` fresh itself. |
-| `clawpatch` | The [protoPatch](https://github.com/protoLabsAI/protoPatch) CLI: `npm i -g @protolabsai/protopatch`. Missing it degrades the structural lane to a gap, never an error. See [structural](structural.md). |
+| `clawpatch` | Needs Node.js 22 or newer. The [protoPatch](https://github.com/protoLabsAI/protoPatch) CLI: `npm i -g @protolabsai/protopatch`. Missing it degrades the structural lane to a gap, never an error. See [structural](structural.md). |
 | Gateway credentials in the host env | `GATEWAY_API_KEY` or `OPENAI_API_KEY`, plus `OPENAI_BASE_URL` (or `pr_reviewer.gateway_base_url`) for a non-default gateway. clawpatch reads these. `pr_reviewer.gateway_api_key_env` names a different env var for the key. |
 | A GitHub App (recommended) | Reviews post as the App's bot identity and checks need App auth. A PAT or machine user works for a trial but cannot write check runs. |
 
-## Install the plugin
+## Install the plugins
+
+From your protoAgent checkout, or with **Settings → Plugins** in the console:
 
 ```bash
+python -m server plugin install https://github.com/protoLabsAI/github-plugin
 python -m server plugin install https://github.com/protoLabsAI/pr-reviewer-plugin --ref main
+npm i -g @protolabsai/protopatch
 ```
 
-The plugin ships **disabled** (`enabled: false` in the manifest): enabling it is your trust
-decision. Turn it on in **Settings → Plugins → PR reviewer**; it hot-mounts, no restart.
-Or in config:
+Both plugins ship **disabled**: enabling them is your trust decision. Turn on **Workflows**,
+**GitHub** and **PR reviewer** in **Settings → Plugins**, or in config:
 
 ```yaml
 plugins:
-  enabled: [github, pr-reviewer]
+  enabled: [workflows, github, pr-reviewer]
 ```
 
 ## Create the GitHub App

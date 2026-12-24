@@ -76,7 +76,7 @@ follows a convention. Same scoping and outcomes as `search_pr_repo`; `FILES` for
 
 Render the PR-review eval report: completion rate, verdict and recipe mix, latency percentiles,
 typed drops, promotion decisions, and (with `three_way=True`, the default) a per-PR comparison of
-our verdicts against Quinn's review states and CodeRabbit activity on the same PRs.
+our verdicts against another review agent's review states and CodeRabbit activity on the same PRs.
 
 | Arg | Type | Default | |
 |---|---|---|---|
