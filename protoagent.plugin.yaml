@@ -114,7 +114,7 @@ config:
   structural_jobs: 4           # concurrent feature reviews per structural pass (clawpatch --jobs). Unset,
                                # clawpatch runs ~half the CPU cores of them (max 10) — each a 50-115k-token
                                # prompt, so one big PR floods the smart lane's KV cache and everything on it
-                               # times out (#221, homelab-iac#284). 95% of passes have <= 3 features and are
+                               # times out (#221). 95% of passes have <= 3 features and are
                                # untouched by 4. A pass takes ceil(features/jobs) waves, so if you LOWER this
                                # also raise time_budget_s (the wall clock is fixed). 0 = clawpatch's own
                                # default (no --jobs): the rollback switch. Clamped to 10.
@@ -160,7 +160,7 @@ config:
                                # into ~/.protoagent/pr-reviewer/tools/ruff/); no such diagnostic at the cited
                                # line ⇒ dropped (#232). Any failure leaves the finding unchecked.
   lint_check_budget_s: 90      # wall-clock cap for the whole check (install + runs) per structural pass
-  checkout_ttl_s: 3600         # cache entry freshness window (Quinn's model: ~token lifetime)
+  checkout_ttl_s: 3600         # cache entry freshness window (~token lifetime)
   checkout_max_entries: 50     # LRU prune caps (enforced on prune())
   checkout_max_bytes: 5000000000
 

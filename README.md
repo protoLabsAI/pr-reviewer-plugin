@@ -41,18 +41,28 @@ label (default `auto-merge`).
 
 ## Quick start
 
+You need protoAgent 0.186.0 or newer with a working model, `git`, an authenticated `gh`, and
+Node.js 22 or newer for the structural engine.
+
+**1. Install.** Run these from your protoAgent checkout. The `github` plugin is not built into
+protoAgent, so install it too.
+
 ```bash
+python -m server plugin install https://github.com/protoLabsAI/github-plugin
 python -m server plugin install https://github.com/protoLabsAI/pr-reviewer-plugin --ref main
 npm i -g @protolabsai/protopatch     # the structural engine (clawpatch)
 ```
 
-Installing does not enable it. Create a GitHub App, point its webhook at your agent, then
-enable **PR reviewer** in **Settings → Plugins**:
+**2. Create a GitHub App** and point its webhook at your agent. The permissions and events are
+listed in [install](docs/install.md#create-the-github-app).
+
+**3. Enable three plugins.** Installing does not enable them. **Workflows** ships with
+protoAgent but is off by default, and no review runs without it.
 
 ```yaml
 # config/langgraph-config.yaml
 plugins:
-  enabled: [github, pr-reviewer]
+  enabled: [workflows, github, pr-reviewer]
 
 pr_reviewer:
   repos: [my-org/my-repo]     # empty = every repo the App installation covers
@@ -60,9 +70,11 @@ pr_reviewer:
   viewer_login: "my-reviewer[bot]"
 ```
 
-Secrets (`webhook_secret`, `app_private_key`) go in Settings, which routes them to the
-untracked secrets overlay. Step-by-step setup, App permissions and events, and a smoke test
-are in [install](docs/install.md).
+**4. Add the secrets.** In **Settings → Plugins → PR reviewer**, set the webhook secret, the
+App ID and the App private key.
+
+**5. Get a first review.** Open a pull request that is not a draft, on a watched repo. A review
+posts when the panel finishes. The full [smoke test](docs/install.md#smoke-test) has more checks.
 
 ## Documentation
 

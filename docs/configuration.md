@@ -5,11 +5,16 @@ reviewer for the fields it exposes). Defaults are the manifest's; your config ov
 
 ## How a value is resolved
 
-Operator-tunable keys read **config first, env as a fallback**, so headless config-as-code
-deployments (where the config volume is seed-once) can set them in the compose env, which is
-re-applied on every roll. A config key that is **present** wins; the env only fills an unset or
-empty key. For `repos` and the booleans, the seed config ships `repos: []` / the default boolean,
-so an env value applies only where noted. When in doubt, set the config key.
+Keys read **config first, env as a fallback**. There is one catch. protoAgent merges the
+manifest's defaults into your config, so a key the manifest defaults is always present.
+
+**For these keys the env var is never read on a protoAgent host.** Set them in config:
+`shadow_mode`, `promotion_owner`, `auto_merge_label`, `qa_check`, `prior_recheck`,
+`verify_reruns`, `llm_refutation_memory`, `max_concurrent_panels`, `max_patch_chars`,
+`finding_accounting_gate`, `finder_timeout_s`, `synthesize_timeout_s` and `verify_timeout_s`.
+
+Other keys use their env var when the config key is unset or empty. That includes `repos`,
+`auto_merge_repos`, `regate`, `summon` and the webhook secret. When in doubt, set the config key.
 
 Reads are **live**: every key is resolved on each use through the host's `live_config` view
 (issue #11). Editing `repos` or flipping `shadow_mode` in Settings takes effect without a restart.
@@ -29,10 +34,10 @@ never the main YAML.
 |---|---|---|---|
 | `repos` | `[]` | `PR_REVIEWER_REPOS` | Repos (`owner/name`) the dispatcher manages. Env is comma, space or newline separated; config wins only when non-empty. **Empty in both = every repo the App installation covers.** |
 | `default_repo` | `""` | | Repo the `protopatch_review` tool falls back to when `repo` is omitted and no round binds one |
-| `shadow_mode` | `true` | `PR_REVIEWER_SHADOW_MODE` | `true`: every verdict posts as a `COMMENT` review and never blocks. A present config bool (including `false`) wins over env |
+| `shadow_mode` | `true` | `PR_REVIEWER_SHADOW_MODE` | `true`: every verdict posts as a `COMMENT` review and never blocks. Set it in config; the env var is not read on a host |
 | `promotion_owner` | `false` | `PR_REVIEWER_PROMOTION_OWNER` | `true` (and `shadow_mode: false`): this agent owns approve-on-green and the `QA panel` check. Two promoters racing double-merge |
 | `auto_merge_repos` | `[]` | `PR_REVIEWER_AUTO_MERGE_REPOS` | Repos (`owner/name`, case-insensitive) opted in to arming native squash auto-merge on promotion for `main`-targeting PRs. Env is comma, space or newline separated; config wins only when non-empty. Empty in both = no repo-wide opt-in; the label path still applies. A FAIL disarms auto-merge on every repo regardless |
-| `auto_merge_label` | `"auto-merge"` | `PR_REVIEWER_AUTO_MERGE_LABEL` | A `main`-targeting PR carrying this label is armed on promotion on any repo. A present config value (including `""`, which turns the label path off) wins over env |
+| `auto_merge_label` | `"auto-merge"` | `PR_REVIEWER_AUTO_MERGE_LABEL` | A `main`-targeting PR carrying this label is armed on promotion on any repo. Set it in config; the env var is not read on a host. `""` turns the label path off |
 | `qa_check` | `true` | `PR_REVIEWER_QA_CHECK` | Publish the [`QA panel`](checks.md#qa-panel) check run. Rides the promotion-owner gate. `false` keeps approve-on-green without the check |
 | `regate` | `true` | `PR_REVIEWER_REGATE` | Arm a block for a standing FAIL once CI is terminal. `false` stops arming blocks while keeping the formal seat, promotion and backfill: the lever to pull when the panel emits false FAILs |
 | `summon` | `true` | `PR_REVIEWER_SUMMON` | The [comment-command surface](usage.md#comment-commands) and the pause check on the automated path |

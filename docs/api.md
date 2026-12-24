@@ -112,5 +112,5 @@ The telemetry summary as JSON.
 
 ### `GET /eval/three-way`
 
-The stage-1 comparison: the telemetry summary, per-PR rows (ours vs Quinn vs CodeRabbit), and the
+The stage-1 comparison: the telemetry summary, per-PR rows (ours vs another review agent vs CodeRabbit), and the
 rendered markdown report.

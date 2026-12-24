@@ -32,7 +32,7 @@ To count structural gaps, count either `structural_unavailable` (delivered nothi
 `GET /eval`, `GET /eval/three-way` and the `pr_review_eval` agent tool render it: completion rate,
 verdict and recipe mix, latency percentiles with a **p50 per step** and a slowest-step histogram
 ("the panel is slow" is not actionable across nine steps), typed drops, promotion decisions, and
-the three-way comparison of our verdicts against Quinn's and CodeRabbit's on the same PRs.
+the three-way comparison of our verdicts against another review agent's and CodeRabbit's on the same PRs.
 
 Use it to decide when to leave shadow mode.
 
@@ -108,5 +108,5 @@ findings, but unknown seeded context keeps the round held.
 
 `tests/test_runner_contract_327.py` and `tests/runner_fixtures.py` exercise consumer
 behavior without a host checkout. These fixtures are **not native probe evidence**.
-The native producer probe is bd-pe6vb / protoAgent #5092 and remains subject to its
-own merge checks. Passing consumer tests does not clear that host-probe safety hold.
+The native producer probe is protoAgent #5092 and remains subject to its own merge
+checks. Passing consumer tests does not clear that host-probe safety hold.
